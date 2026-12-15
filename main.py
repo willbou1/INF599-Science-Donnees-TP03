@@ -110,123 +110,53 @@ if "pt6" in args:
     train_ratings = pd.read_csv("output/ratings_apprentissage.csv")
     evaluation_ratings = pd.read_csv("output/ratings_evaluation.csv")
 
-    # Convert IDs into compact integer indices
-    users = pd.Index(train_ratings["userId"].unique())
-    movies = pd.Index(train_ratings["movieId"].unique())
-
-    user_idx = users.get_indexer(train_ratings["userId"])
-    movie_idx = movies.get_indexer(train_ratings["movieId"])
-
-    # Sparse user x movie matrix
-    R = csr_matrix(
-        (train_ratings["rating"].to_numpy(), (user_idx, movie_idx)),
-        shape=(len(users), len(movies))
+    # Trooop de données alors on va prendre 10%
+    users = train_ratings["userId"].drop_duplicates().sample(
+        frac=0.02, random_state=42
     )
+    train_ratings = train_ratings[
+        train_ratings["userId"].isin(users)
+    ]
+    evaluation_ratings = evaluation_ratings[
+        evaluation_ratings["userId"].isin(users)
+    ]   
 
-    # User averages
-    user_means = np.asarray(R.sum(axis=1)).ravel() / np.maximum(
-        np.diff(R.indptr), 1
-    )
+    # Matrice utilisateurs x films
+    R = train_ratings.pivot(index="userId", columns="movieId", values="rating")
 
-    global_mean = train_ratings["rating"].mean()
-
-    # Users who rated each movie
-    movie_users = defaultdict(set)
-
-    for u, m in zip(user_idx, movie_idx):
-        movie_users[m].add(u)
-
-    # Cache Pearson similarities
-    similarity_cache = {}
-
-    def similarity(u, v):
-        key = (min(u, v), max(u, v))
-
-        if key in similarity_cache:
-            return similarity_cache[key]
-
-        start_u, end_u = R.indptr[u], R.indptr[u + 1]
-        start_v, end_v = R.indptr[v], R.indptr[v + 1]
-
-        movies_u = R.indices[start_u:end_u]
-        ratings_u = R.data[start_u:end_u]
-
-        movies_v = R.indices[start_v:end_v]
-        ratings_v = R.data[start_v:end_v]
-
-        common, idx_u, idx_v = np.intersect1d(
-            movies_u, movies_v, return_indices=True
-        )
-
-        if len(common) < 3:
-            similarity_cache[key] = 0.0
-            return 0.0
-
-        a = ratings_u[idx_u] - user_means[u]
-        b = ratings_v[idx_v] - user_means[v]
-
-        denominator = np.linalg.norm(a) * np.linalg.norm(b)
-
-        sim = np.dot(a, b) / denominator if denominator else 0.0
-
-        similarity_cache[key] = sim
-        return sim
-
+    # Corrélation de Pearson entre utilisateurs
+    similarities = R.T.corr(min_periods=3)
 
     def predict(user, movie):
-        if user not in users or movie not in movies:
-            return global_mean
+        if user not in R.index or movie not in R.columns:
+            return train_ratings["rating"].mean()
 
-        u = users.get_loc(user)
-        m = movies.get_loc(movie)
+        neighbors = similarities[user].drop(index=user)
+        neighbors = neighbors[neighbors > 0].nlargest(20)
 
-        candidates = movie_users[m]
+        ratings = R[movie].dropna()
+        neighbors = neighbors[neighbors.index.isin(ratings.index)]
 
-        neighbors = []
+        if neighbors.empty:
+            return R.loc[user].mean()
 
-        for v in candidates:
-            if v == u:
-                continue
-
-            sim = similarity(u, v)
-
-            if sim > 0:
-                neighbors.append((sim, v))
-
-        neighbors = sorted(
-            neighbors, reverse=True
-        )[:20]
-
-        if not neighbors:
-            return user_means[u]
-
-        numerator = 0.0
-        denominator = 0.0
-
-        for sim, v in neighbors:
-            start, end = R.indptr[v], R.indptr[v + 1]
-            pos = np.searchsorted(R.indices[start:end], m)
-
-            if pos < end - start and R.indices[start + pos] == m:
-                rating = R.data[start + pos]
-                numerator += sim * rating
-                denominator += sim
-
-        if denominator == 0:
-            return user_means[u]
-
-        return np.clip(numerator / denominator, 1, 5)
-
+        return np.clip(
+            (neighbors * ratings[neighbors.index]).sum() / neighbors.sum(),
+            1, 5
+        )
 
     evaluation_ratings["prediction"] = [
         predict(row.userId, row.movieId)
         for row in evaluation_ratings.itertuples()
     ]
 
-    mae = np.abs(
-        evaluation_ratings["rating"] -
-        evaluation_ratings["prediction"]
-    ).mean()
+    print("Scores: ")
+    print(evaluation_ratings["rating"])
+    print("Scores prédits: ")
+    print(evaluation_ratings["prediction"])
 
+    mae = (
+        evaluation_ratings["rating"] - evaluation_ratings["prediction"]
+    ).abs().mean()
     print(f"MAE : {mae:.4f}")
 
